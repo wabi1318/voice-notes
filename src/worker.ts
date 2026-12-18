@@ -7,9 +7,9 @@ import { startControlServer, sendControl } from "./control.ts";
 import { recordInWorker, validateTranscript } from "./capture.ts";
 import { prepareNativeCapture } from "./native-capture.ts";
 import { acquireProcessLock, isProcessLockActive, tryAcquireProcessLock, type ProcessLock } from "./locks.ts";
-import { requireCommand, startCommand, waitForChild } from "./processes.ts";
+import { startCommand, waitForChild } from "./processes.ts";
 import { createPrivateSession, deleteCategoryFolder, deleteSessionDirectory, listRecords } from "./storage.ts";
-import { analyzeTranscript } from "./summary.ts";
+import { analyzeTranscript, verifyClaudeReady } from "./summary.ts";
 import {
   clearActiveSessionMarker,
   ensureRunDirectory,
@@ -290,7 +290,7 @@ export async function startCapture(
 ): Promise<string> {
   const effectiveTranslationMode = recognitionLanguage === "en-US" ? translationMode : "off";
   await prepareNativeCapture();
-  await requireCommand("codex");
+  await verifyClaudeReady();
   if (effectiveTranslationMode === "en-ja") {
     const translator = await startNativeTranslator();
     await translator.close();

@@ -1,6 +1,6 @@
 # Voice Notes
 
-Macのマイク音声と再生音を文字起こしし、原文を残したままCodex CLIで修正・要約するターミナルアプリです。
+Macのマイク音声と再生音を文字起こしし、原文を残したままClaude Codeで修正・要約するターミナルアプリです。
 英語の録音では、Appleの内蔵翻訳で原文と日本語訳を並べて表示できます。
 
 ![フォルダとノートを選ぶホーム画面](docs/images/home.png)
@@ -11,7 +11,7 @@ Macのマイク音声と再生音を文字起こしし、原文を残したま�
 - [Bun](https://bun.com/docs/installation) 1.3.0以降
 - Node.js 26.4.0以降
 - macOS 26対応のXcode Command Line Tools
-- インストール・認証済みの[Codex CLI](https://developers.openai.com/codex/cli)（要約生成の確認版: 0.160.1）
+- インストール・ログイン済みの[Claude Code](https://code.claude.com/docs/en/overview)（要約生成の確認版: 2.1.348）
 
 Xcode Command Line Toolsが未導入なら、`xcode-select --install`を実行してください。
 
@@ -63,8 +63,10 @@ bun run start
 原文は修正結果で上書きしません。AIによる修正・要約は原文と照らして確認してください。
 
 文字起こしと同時翻訳はMac内で処理します。
-修正・要約時には原文を、タイトル生成時には要約をCodex CLIへ送信します。利用条件はCodexの契約に従います。
-要約処理にはCodex CLIの既定モデル・接続先を使い、独自の設定は適用しません。
+修正・要約時には原文を、タイトル生成時には要約をClaude Codeへ送信します。利用条件はClaudeの契約に従い、ログイン中の契約の利用枠を使います。
+要約処理にはClaude Codeの既定モデルを使い、利用者の設定ファイル・CLAUDE.md・MCP・ツールは読み込みません。送信先や課金先を変えうる環境変数（`ANTHROPIC_API_KEY`など）もClaude Codeへ渡しません。
+ただし、`claude setup-token`で作る長期トークン（`CLAUDE_CODE_OAUTH_TOKEN`）が設定されていると、キーチェーンのログインより優先して、そのトークンのアカウントの利用枠で要約します。
+録音を始める前に、Claude Codeが要約に必要な機能に対応しているか、ログイン済みかを確かめます。
 
 処理待ちの音声を端末内に一時退避する場合がありますが、処理終了・異常終了後に音声ファイルは残りません。
 
