@@ -31,7 +31,7 @@ setInterval(() => {}, 1000);
     await writeFile(join(fakeBin, "claude"), `#!/usr/bin/env bun
 const args = process.argv.slice(2);
 if (args[0] === "--help") { process.stdout.write("  --restricted\\n"); process.exit(0); }
-if (args[0] === "auth") { process.stdout.write(JSON.stringify({ loggedIn: true })); process.exit(0); }
+if (args.join(" ") === "--restricted auth status --json") { process.stdout.write(JSON.stringify({ loggedIn: true })); process.exit(0); }
 let input = "";
 for await (const chunk of process.stdin) input += chunk;
 process.stdout.write(input.includes("<summary>\\n") ? "テスト会議" : "# 修正した文字起こし\\nHello.\\n\\n# 要約\\nテスト要約\\n");

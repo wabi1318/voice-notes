@@ -99,8 +99,8 @@ async function composeClaudeInput(inputPath: string, prompt: string, inputTag: C
 }
 
 // 環境変数のAPIキーはログイン中の契約より優先されるため、送信先・認証・モデル・課金先を変えうるClaude向けの変数を渡さない。
-// ログイン情報の置き場所を示すCLAUDE_CONFIG_DIRだけは、ログイン中の契約を使うために残す。
-const KEPT_CLAUDE_VARIABLES = new Set(["CLAUDE_CONFIG_DIR"]);
+// 契約のログインに使う変数だけは残す。CLAUDE_CONFIG_DIRはログイン情報の置き場所、CLAUDE_CODE_OAUTH_TOKENは`claude setup-token`で作る長期トークン。
+const KEPT_CLAUDE_VARIABLES = new Set(["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"]);
 
 export function buildClaudeEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(environment).filter(([name]) =>
@@ -108,8 +108,16 @@ export function buildClaudeEnvironment(environment: NodeJS.ProcessEnv): NodeJS.P
 }
 
 const CLAUDE_CHECK_TIMEOUT_MS = 10_000;
+const MILLISECONDS_PER_SECOND = 1_000;
+// 確認でも本番の要約と同じく設定ファイルを読まないよう、ログインの確認にも--restrictedを付ける。
+const CLAUDE_AUTH_STATUS_ARGUMENTS = ["--restricted", "auth", "status", "--json"] as const;
 
-async function runClaudeCheck(claudePath: string, args: readonly string[]): Promise<Readonly<{ code: number | null; output: string }>> {
+async function runClaudeCheck(
+  claudePath: string,
+  args: readonly string[],
+  subject: string,
+  timeoutMs: number,
+): Promise<Readonly<{ code: number; output: string }>> {
   const childProcess = startCommand(claudePath, args, {
     env: buildClaudeEnvironment(process.env),
     stdio: ["ignore", "pipe", "ignore"],
@@ -118,7 +126,16 @@ async function runClaudeCheck(claudePath: string, args: readonly string[]): Prom
   childProcess.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
     output += chunk;
   });
-  const exit = await waitForChild(childProcess, CLAUDE_CHECK_TIMEOUT_MS);
+  let exit: ChildExit;
+  try {
+    exit = await waitForChild(childProcess, timeoutMs);
+  } catch {
+    // 起動できない場合や、時間切れのあと止まらない場合。古い版や未ログインと取り違えないよう、別の文言にする。
+    throw new Error(`Claude Codeの${subject}を確かめられませんでした。Claude Codeを起動できるか確認してください`);
+  }
+  if (exit.code === null) {
+    throw new Error(`Claude Codeの${subject}の確認が${timeoutMs / MILLISECONDS_PER_SECOND}秒以内に終わりませんでした。もう一度録音を始めてください`);
+  }
   return { code: exit.code, output };
 }
 
@@ -132,13 +149,14 @@ function isLoggedIn(statusOutput: string): boolean {
 }
 
 // 古い版や未ログインのままでは録音を終えてから要約で初めて失敗するため、録音を始める前に確かめる。
-export async function verifyClaudeReady(): Promise<void> {
+export async function verifyClaudeReady(timeoutMs = CLAUDE_CHECK_TIMEOUT_MS): Promise<void> {
   const claudePath = await requireCommand("claude");
-  const help = await runClaudeCheck(claudePath, ["--help"]);
-  if (help.code !== 0 || !/(^|\s)--restricted\b/mu.test(help.output)) {
+  const help = await runClaudeCheck(claudePath, ["--help"], "版", timeoutMs);
+  // --restricted-toolsのような別の名前に一致しないよう、後ろが区切りであることも確かめる。
+  if (help.code !== 0 || !/(^|\s)--restricted(?=[\s,=]|$)/mu.test(help.output)) {
     throw new Error("Claude Codeが要約に必要な機能（--restricted）に対応していません。2.1.348以降へ更新してください");
   }
-  const authentication = await runClaudeCheck(claudePath, ["auth", "status", "--json"]);
+  const authentication = await runClaudeCheck(claudePath, CLAUDE_AUTH_STATUS_ARGUMENTS, "ログイン状態", timeoutMs);
   if (!isLoggedIn(authentication.output)) {
     throw new Error("Claude Codeにログインしていません。`claude auth login`でログインしてから録音してください");
   }
