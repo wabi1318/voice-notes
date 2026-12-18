@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { access, mkdtemp, readFile, realpath, rename, rm, stat, unlink } from "node:fs/promises";
+import { access, link, lstat, mkdtemp, readFile, realpath, rename, rm, stat, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { createReadStream, createWriteStream } from "node:fs";
+import { createWriteStream } from "node:fs";
 import { Readable, type Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { SUMMARY_PROMPT, SUMMARY_SYSTEM_PROMPT, TITLE_PROMPT } from "./prompts.ts";
@@ -77,12 +77,15 @@ async function reportClaudeFailure(outputPath: string, exit: ChildExit): Promise
   process.stderr.write(`Claudeが${status}で終了しました${message ? `: ${message}` : ""}\n`);
 }
 
-async function* composeClaudeInput(inputPath: string, prompt: string, inputTag: ClaudeInputTag): AsyncGenerator<string | Buffer> {
-  yield `${prompt}\n\n<${inputTag}>\n`;
-  for await (const chunk of createReadStream(inputPath)) {
-    if (Buffer.isBuffer(chunk)) yield chunk;
-  }
-  yield `\n</${inputTag}>\n`;
+// 原文に囲みと同じ閉じタグがあると、その後ろの発言が指示として扱われうるため、無害な表記に置き換える。
+// 大文字や空白を変えた書き方も対象にする。分割して読むとタグが境目で切れるため、原文は一度に読む。
+export function neutralizeClosingTag(content: string, inputTag: ClaudeInputTag): string {
+  return content.replace(new RegExp(`<(\\s*/\\s*${inputTag}\\b)`, "giu"), "&lt;$1");
+}
+
+async function composeClaudeInput(inputPath: string, prompt: string, inputTag: ClaudeInputTag): Promise<Buffer> {
+  const content = neutralizeClosingTag(await readFile(inputPath, "utf8"), inputTag);
+  return Buffer.from(`${prompt}\n\n<${inputTag}>\n${content}\n</${inputTag}>\n`, "utf8");
 }
 
 // Claudeが入力を読み終える前に終了したときに、受け渡し側で起きるエラーの種類。
@@ -95,13 +98,33 @@ async function deliverClaudeInput(
   inputTag: ClaudeInputTag,
 ): Promise<boolean> {
   try {
-    await pipeline(Readable.from(composeClaudeInput(inputPath, prompt, inputTag)), stdin);
+    await pipeline(Readable.from([await composeClaudeInput(inputPath, prompt, inputTag)]), stdin);
     return true;
   } catch (error) {
     // 引数の誤りなどでClaudeが入力を読む前に終了した場合も、終了コードと出力から失敗理由を残す。
     if (isNodeError(error) && error.code !== undefined && INPUT_NOT_DELIVERED_CODES.has(error.code)) return false;
     throw error;
   }
+}
+
+// exFATなどの保存先でリンクを作れないときに返るエラーの種類。
+const LINK_UNSUPPORTED_CODES = new Set(["ENOTSUP", "EOPNOTSUPP", "EPERM"]);
+
+// 完成した一時ファイルに結果の名前を付ける。途中の内容が結果の名前で見えないよう、複製ではなく名前を付ける。
+async function publishClaudeOutput(temporaryOutputPath: string, outputPath: string): Promise<void> {
+  try {
+    // リンクは同じ名前があれば失敗するため、確認と名前付けが1回で済み、既存のファイルを上書きしない。
+    await link(temporaryOutputPath, outputPath);
+    return;
+  } catch (error) {
+    if (!isNodeError(error) || error.code === undefined || !LINK_UNSUPPORTED_CODES.has(error.code)) throw error;
+  }
+  // リンクを作れない保存先だけ、同じ名前がないことを確かめてから付け替える。名前は時刻と乱数で毎回変わる。
+  // 壊れたシンボリックリンクも既存として扱うため、リンク先をたどらずに確かめる。
+  if (await lstat(outputPath).then(() => true, () => false)) {
+    throw new Error("同じ名前のファイルが既にあります");
+  }
+  await rename(temporaryOutputPath, outputPath);
 }
 
 export async function runClaude(
@@ -151,14 +174,8 @@ export async function runClaude(
       process.stderr.write("Claudeの出力が空でした\n");
       return false;
     }
-    // 結果の名前は時刻と乱数で毎回変わるため、直前に確認すれば既存のファイルを上書きしない。
-    if (await access(resolve(outputPath)).then(() => true, () => false)) {
-      process.stderr.write("Claudeの出力と同じ名前のファイルが既にあります\n");
-      return false;
-    }
     try {
-      // 同じフォルダ内の名前の付け替えは途中の内容が見えず、外付けドライブなどリンクを作れない保存先でも使える。
-      await rename(temporaryOutputPath, resolve(outputPath));
+      await publishClaudeOutput(temporaryOutputPath, resolve(outputPath));
     } catch (error) {
       process.stderr.write(`Claudeの出力を保存できませんでした: ${describeError(error)}\n`);
       return false;
