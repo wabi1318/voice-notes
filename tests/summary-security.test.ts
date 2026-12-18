@@ -99,7 +99,11 @@ process.stdout.write(JSON.stringify(result));
   },
 );
 
-test("Claudeが入力を読む前に終了しても失敗理由を残し、結果を作らない", async () => {
+// 終了コード0でも、原文の途中までしか渡っていない要約は成功として扱わない。
+test.each([
+  [1, "Claudeが終了コード1で終了しました: ログインしていません"],
+  [0, "Claudeが入力を最後まで読まずに終了しました"],
+])("Claudeが入力を読む前に終了コード%dで終わっても失敗理由を残し、結果を作らない", async (exitCode, expectedMessage) => {
   const fixtureRoot = await mkdtemp(join(tmpdir(), "voice-note-summary-test-"));
   try {
     const fakeBin = join(fixtureRoot, "bin");
@@ -109,7 +113,7 @@ test("Claudeが入力を読む前に終了しても失敗理由を残し、結�
     const rawPath = join(session, "raw.vtt");
     // 子プロセスへの受け渡し領域を超える量の原文で、入力の途中で相手が終了する状況を作る。
     await writeFile(rawPath, "会議の発言\n".repeat(EARLY_EXIT_TRANSCRIPT_LINES));
-    await writeFile(join(fakeBin, "claude"), "#!/bin/sh\nprintf 'ログインしていません'\nexit 1\n", { mode: 0o700 });
+    await writeFile(join(fakeBin, "claude"), `#!/bin/sh\nprintf 'ログインしていません'\nexit ${exitCode}\n`, { mode: 0o700 });
     const runnerPath = join(fixtureRoot, "run.ts");
     await writeFile(runnerPath, `import { analyzeTranscript } from ${JSON.stringify(summaryModulePath)};
 process.umask(0o077);
@@ -120,7 +124,7 @@ await analyzeTranscript(process.argv[2]!);
     }).then(() => undefined, (error: unknown) => error);
     expect(failure).toBeInstanceOf(Error);
     const failureStderr = failure instanceof Error && "stderr" in failure ? String(failure.stderr) : "";
-    expect(failureStderr).toContain("Claudeが終了コード1で終了しました: ログインしていません");
+    expect(failureStderr).toContain(expectedMessage);
     expect(await readdir(session)).toEqual(["raw.vtt"]);
   } finally {
     await rm(fixtureRoot, { recursive: true, force: true });

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { access, link, mkdtemp, readFile, realpath, rm, stat, unlink } from "node:fs/promises";
+import { access, mkdtemp, readFile, realpath, rename, rm, stat, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createReadStream, createWriteStream } from "node:fs";
@@ -31,6 +31,10 @@ type ClaudeInputTag = "transcript" | "summary";
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
   return error instanceof Error && "code" in error;
+}
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function localFileTimestamp(date: Date): string {
@@ -81,6 +85,9 @@ async function* composeClaudeInput(inputPath: string, prompt: string, inputTag: 
   yield `\n</${inputTag}>\n`;
 }
 
+// Claudeが入力を読み終える前に終了したときに、受け渡し側で起きるエラーの種類。
+const INPUT_NOT_DELIVERED_CODES = new Set(["EPIPE", "ECONNRESET", "ERR_STREAM_PREMATURE_CLOSE"]);
+
 async function deliverClaudeInput(
   stdin: Writable,
   inputPath: string,
@@ -92,7 +99,7 @@ async function deliverClaudeInput(
     return true;
   } catch (error) {
     // 引数の誤りなどでClaudeが入力を読む前に終了した場合も、終了コードと出力から失敗理由を残す。
-    if (isNodeError(error) && error.code === "EPIPE") return false;
+    if (isNodeError(error) && error.code !== undefined && INPUT_NOT_DELIVERED_CODES.has(error.code)) return false;
     throw error;
   }
 }
@@ -124,10 +131,11 @@ export async function runClaude(
         deliverClaudeInput(childProcess.stdin, inputPath, prompt, inputTag),
         pipeline(childProcess.stdout, createWriteStream(temporaryOutputPath, { flags: "wx", mode: 0o600 })),
       ]);
-    } catch {
+    } catch (error) {
       // 出力先を作れないと標準出力が詰まり、子プロセスが終わらなくなるため止める。
       childProcess.kill("SIGTERM");
       await exitPromise.catch(() => undefined);
+      process.stderr.write(`Claudeとの受け渡しに失敗しました: ${describeError(error)}\n`);
       return false;
     }
     const exit = await exitPromise;
@@ -135,11 +143,26 @@ export async function runClaude(
       await reportClaudeFailure(temporaryOutputPath, exit);
       return false;
     }
-    if (!inputDelivered || !(await isFile(temporaryOutputPath)) || (await stat(temporaryOutputPath)).size === 0) {
+    if (!inputDelivered) {
+      process.stderr.write("Claudeが入力を最後まで読まずに終了しました\n");
       return false;
     }
-    // 既存のファイルを上書きしないよう、名前の付け替えではなくリンクを作る。
-    await link(temporaryOutputPath, resolve(outputPath));
+    if (!(await isFile(temporaryOutputPath)) || (await stat(temporaryOutputPath)).size === 0) {
+      process.stderr.write("Claudeの出力が空でした\n");
+      return false;
+    }
+    // 結果の名前は時刻と乱数で毎回変わるため、直前に確認すれば既存のファイルを上書きしない。
+    if (await access(resolve(outputPath)).then(() => true, () => false)) {
+      process.stderr.write("Claudeの出力と同じ名前のファイルが既にあります\n");
+      return false;
+    }
+    try {
+      // 同じフォルダ内の名前の付け替えは途中の内容が見えず、外付けドライブなどリンクを作れない保存先でも使える。
+      await rename(temporaryOutputPath, resolve(outputPath));
+    } catch (error) {
+      process.stderr.write(`Claudeの出力を保存できませんでした: ${describeError(error)}\n`);
+      return false;
+    }
     return true;
   } finally {
     await unlink(temporaryOutputPath).catch(() => undefined);
