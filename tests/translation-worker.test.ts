@@ -28,12 +28,10 @@ process.stdout.write("00:01.000 --> 00:02.000\\n<v System>Welcome.\\n\\n");
 process.on("SIGINT", () => process.stdout.write("00:02.000 --> 00:03.000\\n<v System>Goodbye.", () => process.exit(0)));
 setInterval(() => {}, 1000);
 `, { mode: 0o700 });
-    await writeFile(join(fakeBin, "codex"), `#!/usr/bin/env bun
-const args = process.argv.slice(2);
+    await writeFile(join(fakeBin, "claude"), `#!/usr/bin/env bun
 let input = "";
 for await (const chunk of process.stdin) input += chunk;
-const output = args[args.indexOf("--output-last-message") + 1];
-await Bun.write(output, input.startsWith("# 要約") ? "テスト会議" : "# 修正した文字起こし\\nHello.\\n\\n# 要約\\nテスト要約\\n");
+process.stdout.write(input.includes("<summary>\\n") ? "テスト会議" : "# 修正した文字起こし\\nHello.\\n\\n# 要約\\nテスト要約\\n");
 `, { mode: 0o700 });
     const runner = join(root, "run.ts");
     await writeFile(runner, `import { mock } from "bun:test";

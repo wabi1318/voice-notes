@@ -20,7 +20,7 @@ const root = ${JSON.stringify(root)};
 process.env.VOICE_NOTE_RUN_DIR = join(root,"run");
 process.env.VOICE_NOTE_DISABLE_NOTIFICATIONS = "1";
 await mkdir(join(root,"bin"));
-await writeFile(join(root,"bin/codex"),"#!/bin/sh\\nexit 0\\n",{mode:0o700});
+await writeFile(join(root,"bin/claude"),"#!/bin/sh\\nexit 0\\n",{mode:0o700});
 process.env.PATH = join(root,"bin") + ":" + (process.env.PATH ?? "");
 const processesPath = join(project,"src/processes.ts");
 const processes = await import(processesPath);
@@ -110,7 +110,7 @@ test.skipIf(process.platform !== "darwin").each(["recording", "finished", "faile
   const root = await mkdtemp("/private/tmp/vnpar-");
   try {
     await mkdir(join(root, "bin"));
-    await writeFile(join(root, "bin/codex"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    await writeFile(join(root, "bin/claude"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
     const capture = join(root, "capture");
     await writeFile(capture, `#!/usr/bin/env bun
 process.on("SIGINT",()=>process.exit(0));

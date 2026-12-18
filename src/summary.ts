@@ -1,41 +1,33 @@
 import { randomUUID } from "node:crypto";
-import { access, mkdtemp, readFile, realpath, rm, stat, unlink } from "node:fs/promises";
+import { access, link, mkdtemp, readFile, realpath, rm, stat, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { createReadStream } from "node:fs";
+import { createReadStream, createWriteStream } from "node:fs";
+import { Readable, type Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { CODEX_PROMPT, TITLE_PROMPT } from "./prompts.ts";
-import { requireCommand, startCommand, waitForChild } from "./processes.ts";
+import { SUMMARY_PROMPT, SUMMARY_SYSTEM_PROMPT, TITLE_PROMPT } from "./prompts.ts";
+import { requireCommand, startCommand, waitForChild, type ChildExit } from "./processes.ts";
 import { createPrivateSession, ensurePrivateFile } from "./storage.ts";
 import type { AnalysisResult } from "./domain.ts";
 import { expandPath } from "./config.ts";
 
-const SUMMARY_CODEX_CONFIG = [
-  'default_permissions="voice_note_summary"',
-  'permissions.voice_note_summary.filesystem={":root"="deny",":minimal"="read"}',
-  "permissions.voice_note_summary.network.enabled=false",
-  'approval_policy="never"',
-  'approvals_reviewer="user"',
-  'web_search="disabled"',
-  "mcp_servers={}",
-  "project_doc_max_bytes=0",
-  "skills.include_instructions=false",
-  "features.skip_host_skill_discovery=true",
-  "features.shell_tool=false",
-  "features.shell_snapshot=false",
-  "features.view_image=false",
-  "features.multi_agent=false",
-  "agents.enabled=false",
-  "features.apps=false",
-  "features.plugins=false",
-  "features.hooks=false",
-  "features.memories=false",
-  "features.skill_search=false",
-  "features.tool_suggest=false",
-  "features.browser_use=false",
-  "features.computer_use=false",
-  "features.image_generation=false",
+// 発言中の指示から、保存済みの記録、利用者の設定・CLAUDE.md・接続先を使えないようにする。
+// --restricted（Claude Code 2.1.348の`claude --help`で確認）は設定ファイルを読まず、--tools ""で全ツールを外し、
+// --strict-mcp-configでMCPを読み込まない。CLAUDE.mdを読み込まないことも実際の実行で確かめた。
+const SUMMARY_CLAUDE_ARGUMENTS = [
+  "--print",
+  "--restricted",
+  "--tools",
+  "",
+  "--strict-mcp-config",
+  "--no-session-persistence",
+  "--output-format",
+  "text",
+  "--system-prompt",
+  SUMMARY_SYSTEM_PROMPT,
 ] as const;
+
+type ClaudeInputTag = "transcript" | "summary";
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
   return error instanceof Error && "code" in error;
@@ -71,45 +63,86 @@ export function sanitizeTitle(title: string): string {
   return Array.from(safeTitle).slice(0, 40).join("").replace(/[ .]+$/gu, "");
 }
 
-export async function runCodex(
+const CLAUDE_FAILURE_MESSAGE_MAX_LENGTH = 1_000;
+
+// claude -pは利用上限などの理由を標準出力へ書くため、作業ログで原因を追えるよう標準エラーにも残す。
+async function reportClaudeFailure(outputPath: string, exit: ChildExit): Promise<void> {
+  const output = await readFile(outputPath, "utf8").catch(() => "");
+  const message = Array.from(output.trim()).slice(0, CLAUDE_FAILURE_MESSAGE_MAX_LENGTH).join("");
+  const status = exit.code === null ? `シグナル${exit.signal ?? "不明"}` : `終了コード${exit.code}`;
+  process.stderr.write(`Claudeが${status}で終了しました${message ? `: ${message}` : ""}\n`);
+}
+
+async function* composeClaudeInput(inputPath: string, prompt: string, inputTag: ClaudeInputTag): AsyncGenerator<string | Buffer> {
+  yield `${prompt}\n\n<${inputTag}>\n`;
+  for await (const chunk of createReadStream(inputPath)) {
+    if (Buffer.isBuffer(chunk)) yield chunk;
+  }
+  yield `\n</${inputTag}>\n`;
+}
+
+async function deliverClaudeInput(
+  stdin: Writable,
+  inputPath: string,
+  prompt: string,
+  inputTag: ClaudeInputTag,
+): Promise<boolean> {
+  try {
+    await pipeline(Readable.from(composeClaudeInput(inputPath, prompt, inputTag)), stdin);
+    return true;
+  } catch (error) {
+    // 引数の誤りなどでClaudeが入力を読む前に終了した場合も、終了コードと出力から失敗理由を残す。
+    if (isNodeError(error) && error.code === "EPIPE") return false;
+    throw error;
+  }
+}
+
+export async function runClaude(
   inputPath: string,
   outputPath: string,
   prompt: string,
+  inputTag: ClaudeInputTag,
 ): Promise<boolean> {
-  const codexPath = await requireCommand("codex");
+  const claudePath = await requireCommand("claude");
   const workingDirectory = await mkdtemp(join(tmpdir(), "voice-note-summary-"));
+  // 失敗時のエラー文が修正結果として一覧に出ないよう、一時ファイルへ書き、成功したときだけ結果の名前を付ける。
+  const temporaryOutputPath = join(dirname(resolve(outputPath)), `.claude-output-${randomUUID()}.tmp`);
   try {
-    // 発言中の指示から、保存済みの記録や利用者の接続設定を参照できないようにする。
-    const argumentsList = [
-      "exec",
-      "--ephemeral",
-      "--ignore-user-config",
-      "--ignore-rules",
-      "--strict-config",
-      "--skip-git-repo-check",
-      ...SUMMARY_CODEX_CONFIG.flatMap((setting) => ["--config", setting]),
-      "--cd",
-      workingDirectory,
-      "--output-last-message",
-      resolve(outputPath),
-      prompt,
-    ];
+    // 原文をコマンド引数に載せると他の利用者からプロセス一覧で見えるため、指示と原文はまとめて標準入力で渡す。
     const childProcess = startCommand(
-      codexPath,
-      argumentsList,
-      { cwd: workingDirectory, stdio: ["pipe", "ignore", "inherit"] },
+      claudePath,
+      SUMMARY_CLAUDE_ARGUMENTS,
+      { cwd: workingDirectory, stdio: ["pipe", "pipe", "inherit"] },
     );
-    if (childProcess.stdin === null) throw new Error("Codexへ文字起こしを渡せませんでした");
+    if (childProcess.stdin === null || childProcess.stdout === null) {
+      throw new Error("Claudeへ文字起こしを渡せませんでした");
+    }
     const exitPromise = waitForChild(childProcess);
+    let inputDelivered: boolean;
     try {
-      await pipeline(createReadStream(inputPath), childProcess.stdin);
+      [inputDelivered] = await Promise.all([
+        deliverClaudeInput(childProcess.stdin, inputPath, prompt, inputTag),
+        pipeline(childProcess.stdout, createWriteStream(temporaryOutputPath, { flags: "wx", mode: 0o600 })),
+      ]);
     } catch {
+      // 出力先を作れないと標準出力が詰まり、子プロセスが終わらなくなるため止める。
+      childProcess.kill("SIGTERM");
       await exitPromise.catch(() => undefined);
       return false;
     }
     const exit = await exitPromise;
-    return exit.code === 0 && await isFile(outputPath) && (await stat(outputPath)).size > 0;
+    if (exit.code !== 0) {
+      await reportClaudeFailure(temporaryOutputPath, exit);
+      return false;
+    }
+    if (!inputDelivered || !(await isFile(temporaryOutputPath)) || (await stat(temporaryOutputPath)).size === 0) {
+      return false;
+    }
+    // 既存のファイルを上書きしないよう、名前の付け替えではなくリンクを作る。
+    await link(temporaryOutputPath, resolve(outputPath));
+    return true;
   } finally {
+    await unlink(temporaryOutputPath).catch(() => undefined);
     await rm(workingDirectory, { recursive: true, force: true });
   }
 }
@@ -117,7 +150,7 @@ export async function runCodex(
 async function titleSummary(summaryPath: string, summary: string): Promise<string | undefined> {
   const titleOutputPath = join(dirname(summaryPath), `.title-${randomUUID()}.tmp`);
   try {
-    if (!(await runCodex(summaryPath, titleOutputPath, TITLE_PROMPT))) return undefined;
+    if (!(await runClaude(summaryPath, titleOutputPath, TITLE_PROMPT, "summary"))) return undefined;
     const title = sanitizeTitle((await readFile(titleOutputPath, "utf8")).trim());
     if (!title) return undefined;
 
@@ -147,22 +180,22 @@ export async function analyzeTranscript(rawPath: string, outputRoot?: string): P
 
   const destination = outputRoot === undefined ? dirname(resolvedRawPath) : await createPrivateSession(outputRoot);
   const resultPath = join(destination, `result-${localFileTimestamp(new Date())}-${randomUUID().replaceAll("-", "").slice(0, 8)}.md`);
-  process.stderr.write("文字起こし本文をCodexへ送信し、修正と要約を作成します。\n");
-  if (!(await runCodex(resolvedRawPath, resultPath, CODEX_PROMPT))) {
-    throw new Error(`Codexの処理が完了しませんでした。原文は残っています: ${resolvedRawPath}`);
+  process.stderr.write("文字起こし本文をClaudeへ送信し、修正と要約を作成します。\n");
+  if (!(await runClaude(resolvedRawPath, resultPath, SUMMARY_PROMPT, "transcript"))) {
+    throw new Error(`Claudeの処理が完了しませんでした。原文は残っています: ${resolvedRawPath}`);
   }
 
   const resultText = await readFile(resultPath, "utf8");
   if (!/^#{1,6}[ \t]+修正した文字起こし[ \t]*$/mu.test(resultText)) {
-    throw new Error(`Codexの出力に必要な節がありません。原文と出力を確認してください: ${resultPath}`);
+    throw new Error(`Claudeの出力に必要な節がありません。原文と出力を確認してください: ${resultPath}`);
   }
   const summaryMatch = /^#{1,6}[ \t]+要約[ \t]*$/mu.exec(resultText);
   if (summaryMatch === null) {
-    throw new Error(`Codexの出力に要約がありません。原文と出力を確認してください: ${resultPath}`);
+    throw new Error(`Claudeの出力に要約がありません。原文と出力を確認してください: ${resultPath}`);
   }
   const summaryStart = summaryMatch.index + summaryMatch[0].length;
   const summary = resultText.slice(summaryStart).trim();
-  if (!summary) throw new Error(`Codexの要約が空です。原文と出力を確認してください: ${resultPath}`);
+  if (!summary) throw new Error(`Claudeの要約が空です。原文と出力を確認してください: ${resultPath}`);
 
   let summaryPath = join(destination, "summary.md");
   if (await access(summaryPath).then(() => true).catch(() => false)) {

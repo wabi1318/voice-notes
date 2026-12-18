@@ -23,12 +23,10 @@ const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 
 const fakeBin = join(fixtureRoot, "bin");
 await mkdir(fakeBin);
-await writeFile(join(fakeBin, "codex"), `#!/usr/bin/env bun
-const args = process.argv.slice(2);
+await writeFile(join(fakeBin, "claude"), `#!/usr/bin/env bun
 for await (const chunk of process.stdin) {}
 await new Promise(resolve => setTimeout(resolve, 350));
-const output = args[args.indexOf('--output-last-message') + 1];
-await Bun.write(output, '# 修正した文字起こし\\nテスト本文\\n\\n# 要約\\nテスト要約\\n');
+process.stdout.write('# 修正した文字起こし\\nテスト本文\\n\\n# 要約\\nテスト要約\\n');
 `, { mode: 0o700 });
 const originalPath = process.env.PATH;
 process.env.PATH = `${fakeBin}:${originalPath ?? ""}`;

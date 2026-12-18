@@ -290,7 +290,7 @@ export async function startCapture(
 ): Promise<string> {
   const effectiveTranslationMode = recognitionLanguage === "en-US" ? translationMode : "off";
   await prepareNativeCapture();
-  await requireCommand("codex");
+  await requireCommand("claude");
   if (effectiveTranslationMode === "en-ja") {
     const translator = await startNativeTranslator();
     await translator.close();
