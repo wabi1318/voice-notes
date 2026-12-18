@@ -83,22 +83,73 @@ export function neutralizeClosingTag(content: string, inputTag: ClaudeInputTag):
   return content.replace(new RegExp(`<(\\s*/\\s*${inputTag}\\b)`, "giu"), "&lt;$1");
 }
 
+// 録音の異常終了で末尾の文字が欠けても要約できるよう、読めない部分は置換文字に変えて続け、作業ログに残す。
+function decodeTranscript(bytes: Buffer, inputPath: string): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    process.stderr.write(`原文にUTF-8として読めない部分があり、置換文字に変えてClaudeへ渡しました: ${inputPath}\n`);
+    return new TextDecoder("utf-8").decode(bytes);
+  }
+}
+
 async function composeClaudeInput(inputPath: string, prompt: string, inputTag: ClaudeInputTag): Promise<Buffer> {
-  const content = neutralizeClosingTag(await readFile(inputPath, "utf8"), inputTag);
+  const content = neutralizeClosingTag(decodeTranscript(await readFile(inputPath), inputPath), inputTag);
   return Buffer.from(`${prompt}\n\n<${inputTag}>\n${content}\n</${inputTag}>\n`, "utf8");
+}
+
+// 環境変数のAPIキーはログイン中の契約より優先されるため、送信先・認証・モデル・課金先を変えうるClaude向けの変数を渡さない。
+// ログイン情報の置き場所を示すCLAUDE_CONFIG_DIRだけは、ログイン中の契約を使うために残す。
+const KEPT_CLAUDE_VARIABLES = new Set(["CLAUDE_CONFIG_DIR"]);
+
+export function buildClaudeEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(environment).filter(([name]) =>
+    KEPT_CLAUDE_VARIABLES.has(name) || !(name.startsWith("ANTHROPIC_") || name.startsWith("CLAUDE"))));
+}
+
+const CLAUDE_CHECK_TIMEOUT_MS = 10_000;
+
+async function runClaudeCheck(claudePath: string, args: readonly string[]): Promise<Readonly<{ code: number | null; output: string }>> {
+  const childProcess = startCommand(claudePath, args, {
+    env: buildClaudeEnvironment(process.env),
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  let output = "";
+  childProcess.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
+    output += chunk;
+  });
+  const exit = await waitForChild(childProcess, CLAUDE_CHECK_TIMEOUT_MS);
+  return { code: exit.code, output };
+}
+
+function isLoggedIn(statusOutput: string): boolean {
+  try {
+    const status: unknown = JSON.parse(statusOutput);
+    return typeof status === "object" && status !== null && "loggedIn" in status && status.loggedIn === true;
+  } catch {
+    return false;
+  }
+}
+
+// 古い版や未ログインのままでは録音を終えてから要約で初めて失敗するため、録音を始める前に確かめる。
+export async function verifyClaudeReady(): Promise<void> {
+  const claudePath = await requireCommand("claude");
+  const help = await runClaudeCheck(claudePath, ["--help"]);
+  if (help.code !== 0 || !/(^|\s)--restricted\b/mu.test(help.output)) {
+    throw new Error("Claude Codeが要約に必要な機能（--restricted）に対応していません。2.1.348以降へ更新してください");
+  }
+  const authentication = await runClaudeCheck(claudePath, ["auth", "status", "--json"]);
+  if (!isLoggedIn(authentication.output)) {
+    throw new Error("Claude Codeにログインしていません。`claude auth login`でログインしてから録音してください");
+  }
 }
 
 // Claudeが入力を読み終える前に終了したときに、受け渡し側で起きるエラーの種類。
 const INPUT_NOT_DELIVERED_CODES = new Set(["EPIPE", "ECONNRESET", "ERR_STREAM_PREMATURE_CLOSE"]);
 
-async function deliverClaudeInput(
-  stdin: Writable,
-  inputPath: string,
-  prompt: string,
-  inputTag: ClaudeInputTag,
-): Promise<boolean> {
+async function deliverClaudeInput(stdin: Writable, input: Buffer): Promise<boolean> {
   try {
-    await pipeline(Readable.from([await composeClaudeInput(inputPath, prompt, inputTag)]), stdin);
+    await pipeline(Readable.from([input]), stdin);
     return true;
   } catch (error) {
     // 引数の誤りなどでClaudeが入力を読む前に終了した場合も、終了コードと出力から失敗理由を残す。
@@ -134,6 +185,13 @@ export async function runClaude(
   inputTag: ClaudeInputTag,
 ): Promise<boolean> {
   const claudePath = await requireCommand("claude");
+  let input: Buffer;
+  try {
+    input = await composeClaudeInput(inputPath, prompt, inputTag);
+  } catch (error) {
+    process.stderr.write(`Claudeへ渡す原文を読めませんでした: ${describeError(error)}\n`);
+    return false;
+  }
   const workingDirectory = await mkdtemp(join(tmpdir(), "voice-note-summary-"));
   // 失敗時のエラー文が修正結果として一覧に出ないよう、一時ファイルへ書き、成功したときだけ結果の名前を付ける。
   const temporaryOutputPath = join(dirname(resolve(outputPath)), `.claude-output-${randomUUID()}.tmp`);
@@ -142,26 +200,42 @@ export async function runClaude(
     const childProcess = startCommand(
       claudePath,
       SUMMARY_CLAUDE_ARGUMENTS,
-      { cwd: workingDirectory, stdio: ["pipe", "pipe", "inherit"] },
+      { cwd: workingDirectory, env: buildClaudeEnvironment(process.env), stdio: ["pipe", "pipe", "inherit"] },
     );
-    if (childProcess.stdin === null || childProcess.stdout === null) {
-      throw new Error("Claudeへ文字起こしを渡せませんでした");
-    }
     const exitPromise = waitForChild(childProcess);
-    let inputDelivered: boolean;
-    try {
-      [inputDelivered] = await Promise.all([
-        deliverClaudeInput(childProcess.stdin, inputPath, prompt, inputTag),
-        pipeline(childProcess.stdout, createWriteStream(temporaryOutputPath, { flags: "wx", mode: 0o600 })),
-      ]);
-    } catch (error) {
-      // 出力先を作れないと標準出力が詰まり、子プロセスが終わらなくなるため止める。
+    // 起動の失敗が待つ前に起きても、受け止め先がないまま処理全体が落ちないようにする。
+    exitPromise.catch(() => undefined);
+    const { stdin, stdout } = childProcess;
+    if (stdin === null || stdout === null) {
       childProcess.kill("SIGTERM");
       await exitPromise.catch(() => undefined);
-      process.stderr.write(`Claudeとの受け渡しに失敗しました: ${describeError(error)}\n`);
+      process.stderr.write("Claudeへ文字起こしを渡せませんでした\n");
       return false;
     }
-    const exit = await exitPromise;
+    // 片方が失敗したら子プロセスを止め、もう片方も終わるのを待ってから片付ける。
+    // 先に一時ファイルを消すと、残った書き込みが後から一時ファイルを作り直して残すため。
+    const stopOnFailure = <T>(task: Promise<T>): Promise<T> => task.catch((error: unknown) => {
+      childProcess.kill("SIGTERM");
+      throw error;
+    });
+    const [inputResult, outputResult] = await Promise.allSettled([
+      stopOnFailure(deliverClaudeInput(stdin, input)),
+      stopOnFailure(pipeline(stdout, createWriteStream(temporaryOutputPath, { flags: "wx", mode: 0o600 }))),
+    ]);
+    if (inputResult.status === "rejected" || outputResult.status === "rejected") {
+      await exitPromise.catch(() => undefined);
+      const reason: unknown = inputResult.status === "rejected" ? inputResult.reason : outputResult.status === "rejected" ? outputResult.reason : undefined;
+      process.stderr.write(`Claudeとの受け渡しに失敗しました: ${describeError(reason)}\n`);
+      return false;
+    }
+    const inputDelivered = inputResult.value;
+    let exit: ChildExit;
+    try {
+      exit = await exitPromise;
+    } catch (error) {
+      process.stderr.write(`Claudeを実行できませんでした: ${describeError(error)}\n`);
+      return false;
+    }
     if (exit.code !== 0) {
       await reportClaudeFailure(temporaryOutputPath, exit);
       return false;

@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { READY_CLAUDE_SCRIPT } from "./fake-claude.ts";
 
 const executeFile = promisify(execFile);
 const project = fileURLToPath(new URL("../", import.meta.url));
@@ -20,7 +21,7 @@ const root = ${JSON.stringify(root)};
 process.env.VOICE_NOTE_RUN_DIR = join(root,"run");
 process.env.VOICE_NOTE_DISABLE_NOTIFICATIONS = "1";
 await mkdir(join(root,"bin"));
-await writeFile(join(root,"bin/claude"),"#!/bin/sh\\nexit 0\\n",{mode:0o700});
+await writeFile(join(root,"bin/claude"),${JSON.stringify(READY_CLAUDE_SCRIPT)},{mode:0o700});
 process.env.PATH = join(root,"bin") + ":" + (process.env.PATH ?? "");
 const processesPath = join(project,"src/processes.ts");
 const processes = await import(processesPath);
@@ -35,7 +36,7 @@ let finishSummary = () => {};
 let enterSummary = () => {};
 const summaryGate = new Promise<void>(resolve => { finishSummary = resolve; });
 const summaryStarted = new Promise<void>(resolve => { enterSummary = resolve; });
-mock.module(join(project,"src/summary.ts"),()=>({analyzeTranscript:async(raw)=>{
+mock.module(join(project,"src/summary.ts"),()=>({verifyClaudeReady:async()=>{},analyzeTranscript:async(raw)=>{
   enterSummary(); await summaryGate;
   return {result_path:raw+".result",summary_path:raw+".summary",title_created:false};
 }}));
@@ -110,7 +111,7 @@ test.skipIf(process.platform !== "darwin").each(["recording", "finished", "faile
   const root = await mkdtemp("/private/tmp/vnpar-");
   try {
     await mkdir(join(root, "bin"));
-    await writeFile(join(root, "bin/claude"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    await writeFile(join(root, "bin/claude"), READY_CLAUDE_SCRIPT, { mode: 0o700 });
     const capture = join(root, "capture");
     await writeFile(capture, `#!/usr/bin/env bun
 process.on("SIGINT",()=>process.exit(0));
@@ -180,7 +181,7 @@ let releaseSummaries=()=>{};
 let enterSummary=()=>{};
 const summaryGate=new Promise<void>(resolve=>{releaseSummaries=resolve;});
 const summaryStarted=new Promise<void>(resolve=>{enterSummary=resolve;});
-mock.module(join(project,"src/summary.ts"),()=>({analyzeTranscript:async(raw)=>{
+mock.module(join(project,"src/summary.ts"),()=>({verifyClaudeReady:async()=>{},analyzeTranscript:async(raw)=>{
  enterSummary();await summaryGate;
  return{result_path:raw+".result",summary_path:raw+".summary",title_created:false};
 }}));
