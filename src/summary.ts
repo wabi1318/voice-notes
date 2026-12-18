@@ -7,6 +7,7 @@ import { Readable, type Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { SUMMARY_PROMPT, SUMMARY_SYSTEM_PROMPT, TITLE_PROMPT } from "./prompts.ts";
 import { ChildForceStoppedError, requireCommand, startCommand, waitForChild, type ChildExit } from "./processes.ts";
+import type { ChildProcess } from "node:child_process";
 import { createPrivateSession, ensurePrivateFile } from "./storage.ts";
 import type { AnalysisResult } from "./domain.ts";
 import { expandPath } from "./config.ts";
@@ -123,6 +124,12 @@ async function runClaudeCheck(
     + `端末で「claude ${args.join(" ")}」を実行し、応答するか確かめてください`;
   let output = "";
   let exit: ChildExit;
+  // 時間切れの後に別のエラーで終わっても時間切れとして伝えるよう、待ち時間と同じ時刻に印を立てる。
+  // 待ち処理より先に予約し、同じ時刻なら先に立つようにする。時計の補正には左右されない。
+  let timedOut = false;
+  const timeoutMark = setTimeout(() => {
+    timedOut = true;
+  }, timeoutMs);
   try {
     const childProcess = startCommand(claudePath, args, {
       env: buildClaudeEnvironment(process.env),
@@ -137,7 +144,10 @@ async function runClaudeCheck(
     if (error instanceof ChildForceStoppedError) {
       throw new Error(`${timeoutMessage}（応答しなかったため強制終了しました）`, { cause: error });
     }
+    if (timedOut) throw new Error(timeoutMessage, { cause: error });
     throw new Error(`Claude Codeの${subject}を確かめられませんでした: ${describeError(error)}`, { cause: error });
+  } finally {
+    clearTimeout(timeoutMark);
   }
   if (exit.timedOut) throw new Error(timeoutMessage);
   if (exit.code === null) {
@@ -171,7 +181,8 @@ export async function verifyClaudeReady(timeoutMs = CLAUDE_CHECK_TIMEOUT_MS): Pr
   }
   const authentication = await runClaudeCheck(claudePath, CLAUDE_AUTH_STATUS_ARGUMENTS, "ログイン状態", timeoutMs);
   const loginStatus = readLoginStatus(authentication.output);
-  if (loginStatus === "unknown") {
+  // 状態を出しつつ失敗で終わる場合（設定の一部を読めない等）も、録音後に初めて失敗しないよう準備完了と扱わない。
+  if (loginStatus === "unknown" || (loginStatus === "logged-in" && authentication.code !== 0)) {
     throw new Error(`Claude Codeのログイン状態を読み取れませんでした（終了コード${authentication.code}）。`
       + `端末で「claude ${CLAUDE_AUTH_STATUS_ARGUMENTS.join(" ")}」を実行して確かめてください`);
   }
@@ -214,6 +225,32 @@ async function publishClaudeOutput(temporaryOutputPath: string, outputPath: stri
   await rename(temporaryOutputPath, outputPath);
 }
 
+// 止める合図を無視されても要約処理が終わるよう、入出力を閉じて合図を送り、猶予のあと強制終了する。
+const CLAUDE_STOP_GRACE_MS = 5_000;
+// 強制終了しても終了を検知できない場合でも、要約処理を失敗として戻すための待ち時間の上限。
+const CLAUDE_STOP_WAIT_LIMIT_MS = 10_000;
+
+export async function stopClaudeProcess(childProcess: ChildProcess, exitPromise: Promise<ChildExit>): Promise<void> {
+  childProcess.stdin?.destroy();
+  childProcess.stdout?.destroy();
+  childProcess.kill("SIGTERM");
+  const forceStop = setTimeout(() => {
+    if (childProcess.exitCode === null && childProcess.signalCode === null) childProcess.kill("SIGKILL");
+  }, CLAUDE_STOP_GRACE_MS);
+  let waitLimit: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      exitPromise.then(() => undefined, () => undefined),
+      new Promise<void>((resolveWait) => {
+        waitLimit = setTimeout(resolveWait, CLAUDE_STOP_WAIT_LIMIT_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(forceStop);
+    if (waitLimit !== undefined) clearTimeout(waitLimit);
+  }
+}
+
 export async function runClaude(
   inputPath: string,
   outputPath: string,
@@ -243,15 +280,15 @@ export async function runClaude(
     exitPromise.catch(() => undefined);
     const { stdin, stdout } = childProcess;
     if (stdin === null || stdout === null) {
-      childProcess.kill("SIGTERM");
-      await exitPromise.catch(() => undefined);
+      await stopClaudeProcess(childProcess, exitPromise);
       process.stderr.write("Claudeへ文字起こしを渡せませんでした\n");
       return false;
     }
     // 片方が失敗したら子プロセスを止め、もう片方も終わるのを待ってから片付ける。
     // 先に一時ファイルを消すと、残った書き込みが後から一時ファイルを作り直して残すため。
+    let stopping: Promise<void> | undefined;
     const stopOnFailure = <T>(task: Promise<T>): Promise<T> => task.catch((error: unknown) => {
-      childProcess.kill("SIGTERM");
+      stopping ??= stopClaudeProcess(childProcess, exitPromise);
       throw error;
     });
     const [inputResult, outputResult] = await Promise.allSettled([
@@ -259,7 +296,7 @@ export async function runClaude(
       stopOnFailure(pipeline(stdout, createWriteStream(temporaryOutputPath, { flags: "wx", mode: 0o600 }))),
     ]);
     if (inputResult.status === "rejected" || outputResult.status === "rejected") {
-      await exitPromise.catch(() => undefined);
+      await stopping;
       const reason: unknown = inputResult.status === "rejected" ? inputResult.reason : outputResult.status === "rejected" ? outputResult.reason : undefined;
       process.stderr.write(`Claudeとの受け渡しに失敗しました: ${describeError(reason)}\n`);
       return false;
