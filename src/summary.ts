@@ -118,34 +118,48 @@ async function runClaudeCheck(
   subject: string,
   timeoutMs: number,
 ): Promise<Readonly<{ code: number; output: string }>> {
-  const childProcess = startCommand(claudePath, args, {
-    env: buildClaudeEnvironment(process.env),
-    stdio: ["ignore", "pipe", "ignore"],
-  });
+  // 毎回固まる場合は録音をやり直しても同じなので、手元で確かめられるコマンドを案内する。
+  const timeoutMessage = `Claude Codeの${subject}の確認が${timeoutMs / MILLISECONDS_PER_SECOND}秒たっても終わりませんでした。`
+    + `端末で「claude ${args.join(" ")}」を実行し、応答するか確かめてください`;
+  const startedAt = Date.now();
+  const hasTimedOut = () => Date.now() - startedAt >= timeoutMs;
   let output = "";
-  childProcess.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
-    output += chunk;
-  });
   let exit: ChildExit;
   try {
+    const childProcess = startCommand(claudePath, args, {
+      env: buildClaudeEnvironment(process.env),
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    childProcess.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
+      output += chunk;
+    });
     exit = await waitForChild(childProcess, timeoutMs);
-  } catch {
-    // 起動できない場合や、時間切れのあと止まらない場合。古い版や未ログインと取り違えないよう、別の文言にする。
-    throw new Error(`Claude Codeの${subject}を確かめられませんでした。Claude Codeを起動できるか確認してください`);
+  } catch (error) {
+    // 時間切れのあと止められなかった場合は、録音の停止に関する文言が出ないよう時間切れとして伝える。
+    if (hasTimedOut()) throw new Error(timeoutMessage, { cause: error });
+    throw new Error(`Claude Codeの${subject}を確かめられませんでした: ${describeError(error)}`, { cause: error });
   }
   if (exit.code === null) {
-    throw new Error(`Claude Codeの${subject}の確認が${timeoutMs / MILLISECONDS_PER_SECOND}秒以内に終わりませんでした。もう一度録音を始めてください`);
+    // 時間切れなら待ち時間を超えている。超えていなければ、Claude Code自体がシグナルで異常終了している。
+    if (hasTimedOut()) throw new Error(timeoutMessage);
+    throw new Error(`Claude Codeの${subject}の確認中に、Claude Codeが異常終了しました（${exit.signal ?? "原因不明"}）`);
   }
   return { code: exit.code, output };
 }
 
-function isLoggedIn(statusOutput: string): boolean {
+type LoginStatus = "logged-in" | "logged-out" | "unknown";
+
+// 引数の誤りなどで状態を読み取れない場合を、未ログインと取り違えないよう区別する。
+function readLoginStatus(statusOutput: string): LoginStatus {
   try {
     const status: unknown = JSON.parse(statusOutput);
-    return typeof status === "object" && status !== null && "loggedIn" in status && status.loggedIn === true;
+    if (typeof status === "object" && status !== null && "loggedIn" in status && typeof status.loggedIn === "boolean") {
+      return status.loggedIn ? "logged-in" : "logged-out";
+    }
   } catch {
-    return false;
+    return "unknown";
   }
+  return "unknown";
 }
 
 // 古い版や未ログインのままでは録音を終えてから要約で初めて失敗するため、録音を始める前に確かめる。
@@ -157,7 +171,12 @@ export async function verifyClaudeReady(timeoutMs = CLAUDE_CHECK_TIMEOUT_MS): Pr
     throw new Error("Claude Codeが要約に必要な機能（--restricted）に対応していません。2.1.348以降へ更新してください");
   }
   const authentication = await runClaudeCheck(claudePath, CLAUDE_AUTH_STATUS_ARGUMENTS, "ログイン状態", timeoutMs);
-  if (!isLoggedIn(authentication.output)) {
+  const loginStatus = readLoginStatus(authentication.output);
+  if (loginStatus === "unknown") {
+    throw new Error(`Claude Codeのログイン状態を読み取れませんでした（終了コード${authentication.code}）。`
+      + `端末で「claude ${CLAUDE_AUTH_STATUS_ARGUMENTS.join(" ")}」を実行して確かめてください`);
+  }
+  if (loginStatus === "logged-out") {
     throw new Error("Claude Codeにログインしていません。`claude auth login`でログインしてから録音してください");
   }
 }

@@ -270,7 +270,12 @@ test.each([
   ["未ログイン", "#!/bin/sh\ncase \"$*\" in --help) echo '  --restricted';; *auth*) echo '{\"loggedIn\":false}'; exit 1;; esac\nexit 0\n", "ログインしていません"],
   // 設定ファイル経由でだけログイン済みに見える場合は、本番と同じ条件の確認で未ログインと判定する。
   ["設定ファイル経由でだけログイン済み", "#!/bin/sh\ncase \"$*\" in --help) echo '  --restricted';; '--restricted auth status --json') echo '{\"loggedIn\":false}'; exit 1;; *auth*) echo '{\"loggedIn\":true}';; esac\nexit 0\n", "ログインしていません"],
-  ["確認が時間内に終わらない", "#!/bin/sh\nexec sleep 5\n", "以内に終わりませんでした"],
+  ["確認が時間内に終わらない", "#!/bin/sh\nexec sleep 5\n", "秒たっても終わりませんでした"],
+  // 時間切れと取り違えないよう、すぐに異常終了した場合は別の文言にする。
+  ["確認中にClaude Codeが異常終了する", "#!/bin/sh\nkill -SEGV $$\n", "異常終了しました（SIGSEGV）"],
+  // 引数を受け付けず状態を読み取れない場合は、未ログインと取り違えない。
+  ["ログイン確認の引数を受け付けない版", "#!/bin/sh\ncase \"$*\" in --help) echo '  --restricted';; *auth*) echo 'error: unknown option' >&2; exit 1;; esac\nexit 0\n", "ログイン状態を読み取れませんでした（終了コード1）"],
+  ["Claude Codeを起動できない", "\u0000\u0001\u0002壊れた実行ファイル", "版を確かめられませんでした: ENOEXEC"],
 ])("録音を始める前にClaude Codeを確かめる: %s", async (_label, fakeScript, expectedMessage) => {
   const fixtureRoot = await mkdtemp(join(tmpdir(), "voice-note-summary-test-"));
   try {
