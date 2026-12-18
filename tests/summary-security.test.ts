@@ -16,6 +16,8 @@ const PRIVATE_DIRECTORY_MODE = 0o700;
 const VERIFY_TEST_TIMEOUT_MS = 300;
 // 通常の停止に応じない場合は、待ち時間のあと5秒待ってから強制終了するため、テストの制限時間を延ばす。
 const FORCE_STOP_TEST_TIMEOUT_MS = 15_000;
+// 猶予5秒のあとすぐ強制終了したことを、待ちの上限10秒まで待った場合と見分けられる値。
+const STOP_AFTER_GRACE_TEST_LIMIT_MS = 8_000;
 // 通常の停止の合図を無視し、強制終了されるまで待ち続ける偽のclaude。CPUを使い続けないよう、空回りせずに眠る。
 const IGNORING_STOP_FAKE_CLAUDE = "#!/bin/sh\ntrap '' TERM\ncat >/dev/null\nwhile :; do sleep 1 >/dev/null 2>&1; done\n";
 
@@ -280,9 +282,10 @@ test.each([
   // 引数を受け付けず状態を読み取れない場合は、未ログインと取り違えない。
   ["ログイン確認の引数を受け付けない版", "#!/bin/sh\ncase \"$*\" in --help) echo '  --restricted';; *auth*) echo 'error: unknown option' >&2; exit 1;; esac\nexit 0\n", "ログイン状態を読み取れませんでした（終了コード1）"],
   // 実行環境によらず同じ失敗になるよう、存在しないインタプリタを指す実行ファイルで起動に失敗させる。
-  ["Claude Codeを起動できない", "#!/nonexistent/voice-note-test-interpreter\n", "版を確かめられませんでした: ENOENT"],
-  // 状態を出しつつ失敗で終わる場合は、準備完了と扱わない。
-  ["ログイン済みと出すが失敗で終わる", "#!/bin/sh\ncase \"$*\" in --help) echo '  --restricted';; *auth*) echo '{\"loggedIn\":true}'; exit 1;; esac\nexit 0\n", "ログイン状態を読み取れませんでした（終了コード1）"],
+  // エラー文の形は実行環境で異なるため、文言とエラーの種類を別々に確かめる。
+  ["Claude Codeを起動できない", "#!/nonexistent/voice-note-test-interpreter\n", ["版を確かめられませんでした", "ENOENT"]],
+  // ログイン済みと出しつつ失敗で終わる場合は、準備完了と扱わず、終了コードで失敗したと伝える。
+  ["ログイン済みと出すが失敗で終わる", "#!/bin/sh\ncase \"$*\" in --help) echo '  --restricted';; *auth*) echo '{\"loggedIn\":true}'; exit 1;; esac\nexit 0\n", "ログイン確認が終了コード1で失敗しました"],
 ])("録音を始める前にClaude Codeを確かめる: %s", async (_label, fakeScript, expectedMessage) => {
   const fixtureRoot = await mkdtemp(join(tmpdir(), "voice-note-summary-test-"));
   try {
@@ -298,7 +301,7 @@ catch (error) { process.stdout.write(error instanceof Error ? error.message : St
     const { stdout } = await executeFile(process.execPath, [runnerPath], {
       env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? ""}` },
     });
-    expect(stdout).toContain(expectedMessage);
+    for (const expectedPart of [expectedMessage].flat()) expect(stdout).toContain(expectedPart);
   } finally {
     await rm(fixtureRoot, { recursive: true, force: true });
   }
@@ -345,7 +348,7 @@ process.stdout.write(JSON.stringify({ milliseconds: performance.now() - startedA
     const { stdout } = await executeFile(process.execPath, [runnerPath]);
     const result: { milliseconds: number; signal: string | null } = JSON.parse(stdout);
     expect(result.signal).toBe("SIGKILL");
-    expect(result.milliseconds).toBeLessThan(FORCE_STOP_TEST_TIMEOUT_MS);
+    expect(result.milliseconds).toBeLessThan(STOP_AFTER_GRACE_TEST_LIMIT_MS);
   } finally {
     await rm(fixtureRoot, { recursive: true, force: true });
   }

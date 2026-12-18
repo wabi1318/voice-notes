@@ -124,17 +124,18 @@ async function runClaudeCheck(
     + `端末で「claude ${args.join(" ")}」を実行し、応答するか確かめてください`;
   let output = "";
   let exit: ChildExit;
-  // 時間切れの後に別のエラーで終わっても時間切れとして伝えるよう、待ち時間と同じ時刻に印を立てる。
-  // 待ち処理より先に予約し、同じ時刻なら先に立つようにする。時計の補正には左右されない。
   let timedOut = false;
-  const timeoutMark = setTimeout(() => {
-    timedOut = true;
-  }, timeoutMs);
+  let timeoutMark: NodeJS.Timeout | undefined;
   try {
     const childProcess = startCommand(claudePath, args, {
       env: buildClaudeEnvironment(process.env),
       stdio: ["ignore", "pipe", "ignore"],
     });
+    // 時間切れの後に別のエラーで終わっても時間切れとして伝えるよう、待ち処理と同じ起点で印を立てる。
+    // 起動にかかった時間を含めず、待ち処理より先に予約して同じ時刻なら先に立つようにする。
+    timeoutMark = setTimeout(() => {
+      timedOut = true;
+    }, timeoutMs);
     childProcess.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
       output += chunk;
     });
@@ -147,7 +148,7 @@ async function runClaudeCheck(
     if (timedOut) throw new Error(timeoutMessage, { cause: error });
     throw new Error(`Claude Codeの${subject}を確かめられませんでした: ${describeError(error)}`, { cause: error });
   } finally {
-    clearTimeout(timeoutMark);
+    if (timeoutMark !== undefined) clearTimeout(timeoutMark);
   }
   if (exit.timedOut) throw new Error(timeoutMessage);
   if (exit.code === null) {
@@ -181,8 +182,12 @@ export async function verifyClaudeReady(timeoutMs = CLAUDE_CHECK_TIMEOUT_MS): Pr
   }
   const authentication = await runClaudeCheck(claudePath, CLAUDE_AUTH_STATUS_ARGUMENTS, "ログイン状態", timeoutMs);
   const loginStatus = readLoginStatus(authentication.output);
-  // 状態を出しつつ失敗で終わる場合（設定の一部を読めない等）も、録音後に初めて失敗しないよう準備完了と扱わない。
-  if (loginStatus === "unknown" || (loginStatus === "logged-in" && authentication.code !== 0)) {
+  // ログイン済みと出しつつ失敗で終わる場合（設定の一部を読めない等）も、録音後に初めて失敗しないよう準備完了と扱わない。
+  if (loginStatus === "logged-in" && authentication.code !== 0) {
+    throw new Error(`Claude Codeのログイン確認が終了コード${authentication.code}で失敗しました。`
+      + `端末で「claude ${CLAUDE_AUTH_STATUS_ARGUMENTS.join(" ")}」を実行して確かめてください`);
+  }
+  if (loginStatus === "unknown") {
     throw new Error(`Claude Codeのログイン状態を読み取れませんでした（終了コード${authentication.code}）。`
       + `端末で「claude ${CLAUDE_AUTH_STATUS_ARGUMENTS.join(" ")}」を実行して確かめてください`);
   }
