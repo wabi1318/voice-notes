@@ -6,7 +6,7 @@ import { createWriteStream } from "node:fs";
 import { Readable, type Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { SUMMARY_PROMPT, SUMMARY_SYSTEM_PROMPT, TITLE_PROMPT } from "./prompts.ts";
-import { requireCommand, startCommand, waitForChild, type ChildExit } from "./processes.ts";
+import { ChildForceStoppedError, requireCommand, startCommand, waitForChild, type ChildExit } from "./processes.ts";
 import { createPrivateSession, ensurePrivateFile } from "./storage.ts";
 import type { AnalysisResult } from "./domain.ts";
 import { expandPath } from "./config.ts";
@@ -121,8 +121,6 @@ async function runClaudeCheck(
   // 毎回固まる場合は録音をやり直しても同じなので、手元で確かめられるコマンドを案内する。
   const timeoutMessage = `Claude Codeの${subject}の確認が${timeoutMs / MILLISECONDS_PER_SECOND}秒たっても終わりませんでした。`
     + `端末で「claude ${args.join(" ")}」を実行し、応答するか確かめてください`;
-  const startedAt = Date.now();
-  const hasTimedOut = () => Date.now() - startedAt >= timeoutMs;
   let output = "";
   let exit: ChildExit;
   try {
@@ -135,13 +133,14 @@ async function runClaudeCheck(
     });
     exit = await waitForChild(childProcess, timeoutMs);
   } catch (error) {
-    // 時間切れのあと止められなかった場合は、録音の停止に関する文言が出ないよう時間切れとして伝える。
-    if (hasTimedOut()) throw new Error(timeoutMessage, { cause: error });
+    // 時間切れのあと通常の停止に応じず強制終了した場合。録音の停止に関する文言が出ないよう言い換える。
+    if (error instanceof ChildForceStoppedError) {
+      throw new Error(`${timeoutMessage}（応答しなかったため強制終了しました）`, { cause: error });
+    }
     throw new Error(`Claude Codeの${subject}を確かめられませんでした: ${describeError(error)}`, { cause: error });
   }
+  if (exit.timedOut) throw new Error(timeoutMessage);
   if (exit.code === null) {
-    // 時間切れなら待ち時間を超えている。超えていなければ、Claude Code自体がシグナルで異常終了している。
-    if (hasTimedOut()) throw new Error(timeoutMessage);
     throw new Error(`Claude Codeの${subject}の確認中に、Claude Codeが異常終了しました（${exit.signal ?? "原因不明"}）`);
   }
   return { code: exit.code, output };

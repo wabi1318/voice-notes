@@ -3,7 +3,11 @@ import { constants } from "node:fs";
 import { delimiter, isAbsolute, resolve } from "node:path";
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 
-export type ChildExit = Readonly<{ code: number | null; signal: NodeJS.Signals | null }>;
+// timedOutは待ち時間を過ぎて止めたことを示す。時計の補正に左右されないよう、待つ側が判定する。
+export type ChildExit = Readonly<{ code: number | null; signal: NodeJS.Signals | null; timedOut: boolean }>;
+
+// 時間切れのあと、通常の停止に応じず強制終了したことを、呼び出し側が文言で区別できるようにする。
+export class ChildForceStoppedError extends Error {}
 export type ChildSignalTarget = Readonly<{ processId: number }>;
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
@@ -79,10 +83,10 @@ export function waitForChild(
     const handleClose = (code: number | null, signal: NodeJS.Signals | null) => {
       cleanup();
       if (didForceStop) {
-        rejectPromise(new Error("録音プロセスが停止しませんでした"));
+        rejectPromise(new ChildForceStoppedError("録音プロセスが停止しませんでした"));
         return;
       }
-      resolvePromise({ code: didTimeout ? null : code, signal });
+      resolvePromise({ code: didTimeout ? null : code, signal, timedOut: didTimeout });
     };
 
     childProcess.once("error", handleError);
