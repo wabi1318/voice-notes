@@ -42,10 +42,10 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@opentui/core": "0.5.11"
+    "@opentui/core": "0.9.19"
   },
   "devDependencies": {
-    "@types/node": "22.13.10",
-    "typescript": "5.8.2"
+    "@types/node": "26.6.12",
+    "typescript": "7.1.2"
   }
 }
